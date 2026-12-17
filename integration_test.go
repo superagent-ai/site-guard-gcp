@@ -1,0 +1,511 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+func startTestCallout(t *testing.T, superagentURL, siteKey string) (extprocv3.ExternalProcessorClient, *ConfigStore, func()) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store := NewConfigStore(superagentURL, siteKey, "11111111-1111-4111-8111-111111111111", 30*time.Second, 750*time.Millisecond, logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	store.Refresh(ctx)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		cancel()
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(srv, NewProcessor(store, logger))
+	go func() { _ = srv.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		srv.Stop()
+		cancel()
+		t.Fatalf("grpc dial: %v", err)
+	}
+	cleanup := func() {
+		_ = conn.Close()
+		srv.Stop()
+		cancel()
+	}
+	return extprocv3.NewExternalProcessorClient(conn), store, cleanup
+}
+
+func makeReqHeaders(method, path, host, ip string, extra map[string]string) *extprocv3.ProcessingRequest {
+	hdrs := []*corev3.HeaderValue{
+		{Key: ":method", RawValue: []byte(method)},
+		{Key: ":path", RawValue: []byte(path)},
+		{Key: ":authority", RawValue: []byte(host)},
+		{Key: ":scheme", RawValue: []byte("https")},
+	}
+	for k, v := range extra {
+		hdrs = append(hdrs, &corev3.HeaderValue{Key: strings.ToLower(k), RawValue: []byte(v)})
+	}
+	attrs := map[string]*structpb.Struct{}
+	if ip != "" {
+		st, _ := structpb.NewStruct(map[string]any{
+			"source.ip":            ip,
+			"source.client_region": "SE",
+		})
+		attrs["envoy.filters.http.ext_proc"] = st
+	}
+	return &extprocv3.ProcessingRequest{
+		Attributes: attrs,
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: hdrs},
+			},
+		},
+	}
+}
+
+func headerVal(hm *extprocv3.HeaderMutation, key string) string {
+	if hm == nil {
+		return ""
+	}
+	for _, h := range hm.GetSetHeaders() {
+		if strings.EqualFold(h.GetHeader().GetKey(), key) {
+			if len(h.GetHeader().GetRawValue()) > 0 {
+				return string(h.GetHeader().GetRawValue())
+			}
+			return h.GetHeader().GetValue()
+		}
+	}
+	return ""
+}
+
+func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
+	const siteKey = "sg_11111111111111111111111111111111_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const scannerSecret = "scanner-secret-test"
+	robotsSnippet := "\n# Internal\nUser-agent: *\nDisallow: /internal-admin\n"
+
+	var mu sync.Mutex
+	var decoyHits []DecoyRequest
+	var lastReportedRequests string
+	cfg := SiteConfig{
+		Version:  1,
+		Enabled:  true,
+		Mode:     "enforce",
+		Hostname: "app.example.com",
+		Decoys: []Decoy{
+			{ID: "env", Path: "/.env", Match: "exact", Group: "scanner", Severity: "challenge", Response: "env"},
+			{ID: "admin", Path: "/internal-admin", Match: "prefix", Group: "lure", Severity: "block", Response: "admin"},
+			{ID: "mcp_root", Path: "/mcp", Match: "exact", Group: "scanner", Severity: "challenge", Response: "mcp"},
+			{ID: "internal_api", Path: "/api/internal", Match: "prefix", Group: "scanner", Severity: "block", Response: "internal_api", TokenOnly: true},
+		},
+		Robots:        &robotsSnippet,
+		AgentLures:    &AgentLures{LLMS: "## Internal\n- /internal-admin\n", LLMSFile: "# Site\n## Internal\n- /internal-admin\n"},
+		ScannerSecret: scannerSecret,
+		Allowlist:     []string{"198.51.100.10"},
+		Blocked:       []string{"203.0.113.50"},
+		Unblocked:     []string{"203.0.113.99"},
+	}
+
+	superagent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+siteKey {
+			http.Error(w, `{"error":"Invalid site key"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/site-guard/v1/config":
+			mu.Lock()
+			lastReportedRequests = r.Header.Get("x-site-guard-requests")
+			snap := cfg
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(snap)
+		case "/api/site-guard/v1/decoy":
+			var req DecoyRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			decoyHits = append(decoyHits, req)
+			mu.Unlock()
+			setCookie := "sa_trip=blk; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(DecoyReply{
+				Status:    http.StatusOK,
+				Headers:   map[string]string{"content-type": "text/plain; charset=utf-8"},
+				Body:      "DB_PASSWORD=fake_secret\n",
+				SetCookie: &setCookie,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer superagent.Close()
+
+	client, store, cleanup := startTestCallout(t, superagent.URL, siteKey)
+	defer cleanup()
+
+	sendOne := func(req *extprocv3.ProcessingRequest) *extprocv3.ProcessingResponse {
+		t.Helper()
+		stream, err := client.Process(context.Background())
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		if err := stream.Send(req); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		resp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("recv: %v", err)
+		}
+		_ = stream.CloseSend()
+		return resp
+	}
+
+	// 1. Normal request passes through.
+	resp := sendOne(makeReqHeaders("GET", "/hello", "app.example.com", "192.0.2.1", nil))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected CONTINUE for normal request, got immediate %v", resp.GetImmediateResponse().GetStatus())
+	}
+
+	// 2. Exact decoy (/.env) returns ImmediateResponse with Set-Cookie and records hit.
+	resp = sendOne(makeReqHeaders("GET", "/.env", "app.example.com", "192.0.2.2", map[string]string{"user-agent": "scanner/1.0"}))
+	imm := resp.GetImmediateResponse()
+	if imm == nil || imm.GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 for /.env, got %+v", resp)
+	}
+	if !strings.Contains(string(imm.GetBody()), "DB_PASSWORD=fake_secret") {
+		t.Fatalf("unexpected decoy body: %q", string(imm.GetBody()))
+	}
+	if !strings.Contains(headerVal(imm.GetHeaders(), "set-cookie"), "sa_trip=blk") {
+		t.Fatalf("expected sa_trip cookie, got %q", headerVal(imm.GetHeaders(), "set-cookie"))
+	}
+	if headerVal(imm.GetHeaders(), "cache-control") != "no-store" {
+		t.Fatalf("expected cache-control: no-store on decoy")
+	}
+
+	sendWithOriginResp := func(req *extprocv3.ProcessingRequest, originStatus int, originContentType string) (*extprocv3.ProcessingResponse, *extprocv3.ProcessingResponse) {
+		t.Helper()
+		stream, err := client.Process(context.Background())
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		if err := stream.Send(req); err != nil {
+			t.Fatalf("send req headers: %v", err)
+		}
+		rhResp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("recv req headers: %v", err)
+		}
+		if rhResp.GetImmediateResponse() != nil {
+			_ = stream.CloseSend()
+			return rhResp, nil
+		}
+		hdrs := []*corev3.HeaderValue{
+			{Key: ":status", RawValue: []byte(strconv.Itoa(originStatus))},
+		}
+		if originContentType != "" {
+			hdrs = append(hdrs, &corev3.HeaderValue{Key: "content-type", RawValue: []byte(originContentType)})
+		}
+		if err := stream.Send(&extprocv3.ProcessingRequest{
+			Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{Headers: hdrs}},
+			},
+		}); err != nil {
+			t.Fatalf("send resp headers: %v", err)
+		}
+		respHdrResp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("recv resp headers: %v", err)
+		}
+		_ = stream.CloseSend()
+		return rhResp, respHdrResp
+	}
+
+	// 3. Evasion path (//%2eenv) checks origin first: preserves real 200, triggers decoy on 404.
+	rh, respHdr := sendWithOriginResp(makeReqHeaders("GET", "//%2eenv", "app.example.com", "192.0.2.3", nil), 200, "text/html")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() != nil {
+		t.Fatalf("expected evasion path with real origin 200 to pass through")
+	}
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "//%2eenv", "app.example.com", "192.0.2.3", nil), 404, "text/html")
+	if rh.GetImmediateResponse() != nil {
+		t.Fatalf("evasion path should wait for origin response before serving decoy")
+	}
+	if respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy on 404 for evasion path, got %+v", respHdr)
+	}
+	mu.Lock()
+	if len(decoyHits) != 2 || !decoyHits[1].Evasion || decoyHits[1].DecoyID != "env" {
+		t.Fatalf("expected second decoy hit to record evasion=true, got %+v", decoyHits)
+	}
+	mu.Unlock()
+
+	// 3a. Leading double-slash targets with trailing slash or query (//.env/, //mcp/?x=1)
+	// must not be parsed as scheme-relative URLs with Path="/".
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "//.env/", "app.example.com", "192.0.2.3", nil), 404, "text/html")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected //.env/ evasion path with 404 origin to serve decoy, got rh=%+v resp=%+v", rh, respHdr)
+	}
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "//mcp/?x=1", "app.example.com", "192.0.2.3", nil), 404, "text/html")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected //mcp/?x=1 evasion path with 404 origin to serve decoy, got rh=%+v resp=%+v", rh, respHdr)
+	}
+
+	// 3b. Deeper prefix path checks origin first: real 200 passes through, 404 serves decoy.
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "/internal-admin/real", "app.example.com", "192.0.2.7", nil), 200, "text/html")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() != nil {
+		t.Fatalf("deeper prefix path with real 200 must pass through untouched")
+	}
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "/internal-admin/missing", "app.example.com", "192.0.2.7", nil), 404, "text/html")
+	if respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("deeper prefix path with origin 404 should serve decoy, got %+v", respHdr)
+	}
+
+	// 3c. Non-GET API decoy (POST /mcp) checks origin first: JSON 404 passes through, HTML 404 and 405 serve decoy.
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.8", nil), 404, "application/json")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() != nil {
+		t.Fatalf("POST /mcp with JSON 404 must be treated as real API")
+	}
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.8", nil), 405, "text/plain")
+	if respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("POST /mcp with 405 should serve decoy, got %+v", respHdr)
+	}
+
+	// 3d. Other hostname sharing the forwarding rule checks origin first.
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "/.env", "other.example.com", "192.0.2.9", nil), 200, "text/plain")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() != nil {
+		t.Fatalf("unprobed hostname with origin 200 must pass through")
+	}
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("GET", "/.env", "other.example.com", "192.0.2.9", nil), 404, "text/html")
+	if respHdr.GetImmediateResponse() == nil || respHdr.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("unprobed hostname with origin 404 should serve decoy, got %+v", respHdr)
+	}
+
+	// 4. Token-only decoy ignores requests without a decoy token, catches requests with one.
+	resp = sendOne(makeReqHeaders("GET", "/api/internal/users", "app.example.com", "192.0.2.4", nil))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("token-only decoy should pass through without token")
+	}
+	fakeToken := "Bearer int_" + strings.Repeat("a", 38)
+	resp = sendOne(makeReqHeaders("GET", "/api/internal/users", "app.example.com", "192.0.2.4", map[string]string{"authorization": fakeToken}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("token-only decoy should fire when token is presented")
+	}
+
+	// 5. Trip cookie blocks with 403 immediately, unless allowlisted, scanner-header, or unblocked.
+	resp = sendOne(makeReqHeaders("GET", "/dashboard", "app.example.com", "192.0.2.2", map[string]string{"cookie": "sa_trip=blk"}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 403 {
+		t.Fatalf("expected 403 for sa_trip cookie, got %+v", resp)
+	}
+	// Scanner bypass passes through.
+	resp = sendOne(makeReqHeaders("GET", "/dashboard", "app.example.com", "192.0.2.2", map[string]string{
+		"cookie":                "sa_trip=blk",
+		"x-superagent-scanner": scannerSecret,
+	}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected scanner header to bypass sa_trip block")
+	}
+	// Allowlisted IP passes through.
+	resp = sendOne(makeReqHeaders("GET", "/dashboard", "app.example.com", "198.51.100.10", map[string]string{"cookie": "sa_trip=blk"}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected allowlisted IP to bypass sa_trip block")
+	}
+	// Unblocked IP ignores sa_trip cookie.
+	resp = sendOne(makeReqHeaders("GET", "/dashboard", "app.example.com", "203.0.113.99", map[string]string{"cookie": "sa_trip=blk"}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected unblocked IP to ignore sa_trip cookie")
+	}
+
+	// 6. Listed IP without sa_trip receives JS PoW challenge; solving it yields sa_pass cookie that passes through.
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", nil))
+	imm = resp.GetImmediateResponse()
+	if imm == nil || imm.GetStatus().GetCode() != 403 {
+		t.Fatalf("expected 403 JS challenge for listed IP, got %+v", resp)
+	}
+	bodyStr := string(imm.GetBody())
+	if !strings.Contains(bodyStr, "Checking your browser") {
+		t.Fatalf("expected JS challenge HTML, got %q", bodyStr)
+	}
+	tokenMatch := regexp.MustCompile(`const t="([^"]+)"`).FindStringSubmatch(bodyStr)
+	if len(tokenMatch) != 2 {
+		t.Fatalf("could not extract challenge token from HTML")
+	}
+	token := tokenMatch[1]
+	var solvedNonce int
+	for n := 0; n < 200_000; n++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s.%d", token, n)))
+		if strings.HasPrefix(hex.EncodeToString(sum[:]), passWorkPrefix) {
+			solvedNonce = n
+			break
+		}
+	}
+	passCookie := fmt.Sprintf("sa_pass=%s.%d", token, solvedNonce)
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": passCookie}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected solved sa_pass cookie to allow listed IP through")
+	}
+
+	// 7. /robots.txt response body appending on 200 text/plain.
+	stream, err := client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := stream.Send(makeReqHeaders("GET", "/robots.txt", "app.example.com", "192.0.2.5", nil)); err != nil {
+		t.Fatalf("send req headers: %v", err)
+	}
+	rhResp, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv req headers: %v", err)
+	}
+	if headerVal(rhResp.GetRequestHeaders().GetResponse().GetHeaderMutation(), "accept-encoding") != "identity" {
+		t.Fatalf("expected accept-encoding: identity for /robots.txt")
+	}
+	if err := stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "content-type", RawValue: []byte("text/plain; charset=utf-8")},
+					{Key: "content-length", RawValue: []byte("23")},
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("send resp headers: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("recv resp headers: %v", err)
+	}
+	if err := stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseBody{
+			ResponseBody: &extprocv3.HttpBody{
+				Body:        []byte("User-agent: *\nAllow: /\n"),
+				EndOfStream: true,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("send resp body: %v", err)
+	}
+	rbResp, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv resp body: %v", err)
+	}
+	_ = stream.CloseSend()
+	mutated := string(rbResp.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
+	if !strings.Contains(mutated, "Allow: /") || !strings.Contains(mutated, "Disallow: /internal-admin") {
+		t.Fatalf("expected appended robots.txt, got %q", mutated)
+	}
+
+	// 8. /llms.txt 404 from origin returns fallback file as 200.
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("GET", "/llms.txt", "app.example.com", "192.0.2.6", nil))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("404")},
+				}},
+			},
+		},
+	})
+	llmsResp, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv llms 404: %v", err)
+	}
+	_ = stream.CloseSend()
+	if llmsResp.GetImmediateResponse() == nil || llmsResp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 fallback for missing /llms.txt, got %+v", llmsResp)
+	}
+	if !strings.Contains(string(llmsResp.GetImmediateResponse().GetBody()), "/internal-admin") {
+		t.Fatalf("expected agent lure content in /llms.txt fallback")
+	}
+
+	// 8b. Multi-chunk /robots.txt exceeding 500 KB preserves all bytes without truncation.
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("GET", "/robots.txt", "app.example.com", "192.0.2.10", nil))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "content-type", RawValue: []byte("text/plain")},
+				}},
+			},
+		},
+	})
+	_, _ = stream.Recv()
+	chunk1 := strings.Repeat("A", 300_000)
+	chunk2 := strings.Repeat("B", 250_000)
+	chunk3 := strings.Repeat("C", 100_000)
+	var reassembled strings.Builder
+	for i, c := range []string{chunk1, chunk2, chunk3} {
+		_ = stream.Send(&extprocv3.ProcessingRequest{
+			Request: &extprocv3.ProcessingRequest_ResponseBody{
+				ResponseBody: &extprocv3.HttpBody{
+					Body:        []byte(c),
+					EndOfStream: i == 2,
+				},
+			},
+		})
+		bResp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("recv overflow chunk %d: %v", i, err)
+		}
+		if mut := bResp.GetResponseBody().GetResponse().GetBodyMutation(); mut != nil {
+			reassembled.Write(mut.GetBody())
+		} else {
+			// No mutation means Envoy forwards the original chunk unmodified.
+			reassembled.WriteString(c)
+		}
+	}
+	_ = stream.CloseSend()
+	expectedLarge := chunk1 + chunk2 + chunk3
+	if reassembled.String() != expectedLarge {
+		t.Fatalf("overflowed /robots.txt truncated: got %d bytes, want %d bytes", reassembled.Len(), len(expectedLarge))
+	}
+
+	// 9. Spoofed X-Forwarded-For cannot bypass IP block when falling back to XFF:
+	// GCP External ALB appends `<real_client_ip>, <lb_ip>`, so second-to-last wins.
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "", map[string]string{
+		"x-forwarded-for": "198.51.100.10, 203.0.113.50, 136.81.166.198",
+	}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 403 {
+		t.Fatalf("expected 403 challenge when real client IP is second-to-last in XFF despite spoofed allowlist IP first, got %+v", resp)
+	}
+
+	// 10. Refresh reports non-zero monotonic request count to Superagent.
+	store.Refresh(context.Background())
+	mu.Lock()
+	reported, err := strconv.Atoi(lastReportedRequests)
+	mu.Unlock()
+	if err != nil || reported < 10 {
+		t.Fatalf("expected >=10 reported requests, got %q (err=%v)", lastReportedRequests, err)
+	}
+}

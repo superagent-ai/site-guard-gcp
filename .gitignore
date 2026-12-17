@@ -1,0 +1,5 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+.DS_Store
+site-guard-gcp
