@@ -688,8 +688,7 @@ func isJSON404Real(response string) bool {
 }
 
 func isDecoyRoot(decoy *Decoy, pathname string) bool {
-	base := strings.TrimRight(decoy.Path, "/")
-	return pathname == base || pathname == base+"/"
+	return pathname == decoy.Path || pathname+"/" == decoy.Path
 }
 
 func originHasNothing(statusCode int, contentType string, decoy *Decoy) bool {
