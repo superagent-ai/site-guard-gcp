@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,8 +24,10 @@ import (
 )
 
 const (
-	packageVersion          = "0.4.2"
+	packageVersion          = "0.4.3"
 	scannerHeader           = "x-superagent-scanner"
+	originCheckHeader       = "x-superagent-origin-check"
+	originBypassHeader      = "x-superagent-origin-bypass"
 	passCookieName          = "sa_pass"
 	passTTLSeconds          = 60 * 60
 	escalatedPassTTLSeconds = 15 * 60
@@ -159,6 +162,7 @@ type localEscalationEntry struct {
 type ConfigStore struct {
 	baseURL      string
 	siteKey      string
+	originKey    string
 	instanceID   string
 	ttl          time.Duration
 	decoyTimeout time.Duration
@@ -182,9 +186,16 @@ func NewConfigStore(
 	decoyTimeout time.Duration,
 	logger *slog.Logger,
 ) *ConfigStore {
+	trimmedKey := strings.TrimSpace(siteKey)
+	originKey := ""
+	if trimmedKey != "" {
+		sum := sha256.Sum256([]byte("superagent-origin:" + trimmedKey))
+		originKey = hex.EncodeToString(sum[:])
+	}
 	return &ConfigStore{
 		baseURL:      strings.TrimRight(baseURL, "/"),
-		siteKey:      strings.TrimSpace(siteKey),
+		siteKey:      trimmedKey,
+		originKey:    originKey,
 		instanceID:   instanceID,
 		ttl:          ttl,
 		decoyTimeout: decoyTimeout,
@@ -550,6 +561,28 @@ func extractTripCookie(cookieHeader string) string {
 	return ""
 }
 
+func constantTimeEqual(a, b string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func hasScannerSecret(header string, secret string) bool {
+	if header == "" || secret == "" {
+		return false
+	}
+	matched := false
+	for _, token := range strings.FieldsFunc(header, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	}) {
+		if constantTimeEqual(token, secret) {
+			matched = true
+		}
+	}
+	return matched
+}
+
 func matchDecoyExact(decoys []Decoy, pathname string) *Decoy {
 	for i := range decoys {
 		d := &decoys[i]
@@ -557,7 +590,10 @@ func matchDecoyExact(decoys []Decoy, pathname string) *Decoy {
 			if pathname == d.Path {
 				return d
 			}
-		} else if strings.HasPrefix(pathname, d.Path) || pathname+"/" == d.Path {
+			continue
+		}
+		base := strings.TrimRight(d.Path, "/")
+		if pathname == base || strings.HasPrefix(pathname, base+"/") {
 			return d
 		}
 	}
@@ -652,7 +688,8 @@ func isJSON404Real(response string) bool {
 }
 
 func isDecoyRoot(decoy *Decoy, pathname string) bool {
-	return pathname == decoy.Path || pathname+"/" == decoy.Path
+	base := strings.TrimRight(decoy.Path, "/")
+	return pathname == base || pathname == base+"/"
 }
 
 func originHasNothing(statusCode int, contentType string, decoy *Decoy) bool {
