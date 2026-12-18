@@ -43,6 +43,7 @@ type streamState struct {
 	lureFile       string // "robots" | "llms" | ""
 	cfg            *SiteConfig
 	pendingDecoy   *pendingDecoyCheck
+	originBypass   bool
 	appendMode     bool
 	responseBuffer bytes.Buffer
 	overflowed     bool
@@ -109,6 +110,8 @@ func headerMap(hm *corev3.HeaderMap) map[string]string {
 		}
 		if prev, exists := out[key]; exists && key == "cookie" {
 			out[key] = prev + "; " + val
+		} else if prev, exists := out[key]; exists && key == scannerHeader {
+			out[key] = prev + "," + val
 		} else if !exists {
 			out[key] = val
 		}
@@ -213,6 +216,10 @@ func (p *Processor) handleRequestHeaders(
 	}
 
 	headers := headerMap(rh.GetHeaders())
+	if constantTimeEqual(headers[originCheckHeader], p.store.originKey) {
+		state.originBypass = true
+		return continueRequestHeaders(nil)
+	}
 	attrs := extractAttributes(req.GetAttributes())
 
 	method := headers[":method"]
@@ -262,7 +269,7 @@ func (p *Processor) handleRequestHeaders(
 		clientIP = clientAddr.String()
 	}
 
-	scanner := cfg.ScannerSecret != "" && strings.Contains(headers[scannerHeader], cfg.ScannerSecret)
+	scanner := hasScannerSecret(headers[scannerHeader], cfg.ScannerSecret)
 	_, allowlisted := matchIPEntry(clientAddr, hasIP, cfg.parsedAllowlist)
 	sanctioned := scanner || allowlisted
 	cookieHeader := headers["cookie"]
@@ -472,6 +479,22 @@ func (p *Processor) handleResponseHeaders(
 	rh *extprocv3.HttpHeaders,
 	state *streamState,
 ) *extprocv3.ProcessingResponse {
+	if state.originBypass {
+		return &extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{
+						Status: extprocv3.CommonResponse_CONTINUE,
+						HeaderMutation: &extprocv3.HeaderMutation{
+							SetHeaders: []*corev3.HeaderValueOption{
+								makeHeader(originBypassHeader, "1", false),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
 	if state.pendingDecoy != nil {
 		headers := headerMap(rh.GetHeaders())
 		statusCode, _ := strconv.Atoi(headers[":status"])

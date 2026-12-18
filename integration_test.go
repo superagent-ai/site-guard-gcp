@@ -658,4 +658,59 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 	if hResp.StatusCode != http.StatusOK || string(hBody) != "ok\n" {
 		t.Fatalf("unexpected /healthz response: status=%d body=%q", hResp.StatusCode, string(hBody))
 	}
+
+	// 12. Prefix decoy boundary: /internal-admin (without trailing slash) must NOT
+	// match sibling path /internal-adminXYZ.
+	resp = sendOne(makeReqHeaders("GET", "/internal-adminXYZ", "app.example.com", "192.0.2.88", nil))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected sibling path /internal-adminXYZ to bypass prefix decoy /internal-admin, got %+v", resp)
+	}
+
+	// 13. Scanner header requires exact delimited token match (rejects substrings, accepts multi-token lists).
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{
+		scannerHeader: "prefix" + cfg.ScannerSecret + "suffix",
+	}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 403 {
+		t.Fatalf("expected substring scanner header to be rejected with 403 challenge, got %+v", resp)
+	}
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{
+		scannerHeader: "other-secret, " + cfg.ScannerSecret + ", third-secret",
+	}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected comma/space-delimited scanner secret token to bypass challenge, got %+v", resp)
+	}
+
+	// 14. Origin-check header bypasses live decoys without billing and stamps x-superagent-origin-bypass: 1.
+	beforeBypass := store.requests.Load()
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (origin-check): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("GET", "/.env", "app.example.com", "192.0.2.88", map[string]string{
+		originCheckHeader: store.originKey,
+	}))
+	bypassReqResp, err := stream.Recv()
+	if err != nil || bypassReqResp.GetImmediateResponse() != nil {
+		t.Fatalf("expected x-superagent-origin-check to bypass live /.env decoy, got %+v (err=%v)", bypassReqResp, err)
+	}
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+				}},
+			},
+		},
+	})
+	bypassRespHdrs, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv origin-check resp headers: %v", err)
+	}
+	_ = stream.CloseSend()
+	if headerVal(bypassRespHdrs.GetResponseHeaders().GetResponse().GetHeaderMutation(), originBypassHeader) != "1" {
+		t.Fatalf("expected %s: 1 on bypassed origin-check response", originBypassHeader)
+	}
+	if store.requests.Load() != beforeBypass {
+		t.Fatalf("origin-check probe must not increment billable requests: before=%d after=%d", beforeBypass, store.requests.Load())
+	}
 }
