@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -121,8 +120,13 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 		AgentLures:    &AgentLures{LLMS: "## Internal\n- /internal-admin\n", LLMSFile: "# Site\n## Internal\n- /internal-admin\n"},
 		ScannerSecret: scannerSecret,
 		Allowlist:     []string{"198.51.100.10"},
-		Blocked:       []string{"203.0.113.50"},
-		Unblocked:     []string{"203.0.113.99"},
+		Blocked:       []string{"203.0.113.50", "203.0.113.51"},
+		Escalated:     []string{"203.0.113.51"},
+		BlockRevisions: map[string]int64{
+			"203.0.113.50": 1766000100000,
+			"203.0.113.51": 1766000100000,
+		},
+		Unblocked: []string{"203.0.113.99"},
 	}
 
 	superagent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,13 +151,24 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 			mu.Lock()
 			decoyHits = append(decoyHits, req)
 			mu.Unlock()
+			var persistedRev int64
+			if req.Passed {
+				persistedRev = 1766000300500
+				mu.Lock()
+				cfg.Escalated = append(cfg.Escalated, "203.0.113.50")
+				cfg.BlockRevisions["203.0.113.50"] = persistedRev
+				mu.Unlock()
+			}
 			setCookie := "sa_trip=blk; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax"
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(DecoyReply{
-				Status:    http.StatusOK,
-				Headers:   map[string]string{"content-type": "text/plain; charset=utf-8"},
-				Body:      "DB_PASSWORD=fake_secret\n",
-				SetCookie: &setCookie,
+				Status:        http.StatusOK,
+				Headers:       map[string]string{"content-type": "text/plain; charset=utf-8"},
+				Body:          "DB_PASSWORD=fake_secret\n",
+				SetCookie:     &setCookie,
+				EscalateIP:    req.Passed,
+				ClearPass:     req.Passed,
+				BlockRevision: persistedRev,
 			})
 		default:
 			http.NotFound(w, r)
@@ -335,33 +350,96 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 		t.Fatalf("expected unblocked IP to ignore sa_trip cookie")
 	}
 
-	// 6. Listed IP without sa_trip receives JS PoW challenge; solving it yields sa_pass cookie that passes through.
+	solveChallenge := func(bodyStr string, expectedBits int, expectedMaxAge int) string {
+		t.Helper()
+		if !strings.Contains(bodyStr, "Checking your browser") {
+			t.Fatalf("expected JS challenge HTML, got %q", bodyStr)
+		}
+		if !strings.Contains(bodyStr, fmt.Sprintf(",b=%d,", expectedBits)) {
+			t.Fatalf("expected %d-bit work in challenge HTML, got %q", expectedBits, bodyStr)
+		}
+		if !strings.Contains(bodyStr, fmt.Sprintf("Max-Age=%d;", expectedMaxAge)) {
+			t.Fatalf("expected Max-Age=%d in challenge HTML, got %q", expectedMaxAge, bodyStr)
+		}
+		tokenMatch := regexp.MustCompile(`const t="([^"]+)"`).FindStringSubmatch(bodyStr)
+		if len(tokenMatch) != 2 {
+			t.Fatalf("could not extract challenge token from HTML")
+		}
+		token := tokenMatch[1]
+		for n := 0; n < 5_000_000; n++ {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%s.%d", token, n)))
+			if hasLeadingZeroBits(sum, expectedBits) {
+				return fmt.Sprintf("sa_pass=%s.%d", token, n)
+			}
+		}
+		t.Fatalf("could not solve %d-bit PoW within iteration budget", expectedBits)
+		return ""
+	}
+
+	// 6. Escalated IP receives stricter 18-bit / 15-minute challenge (shared-IP co-users can still pass).
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.51", nil))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 403 {
+		t.Fatalf("expected 403 escalated challenge for escalated IP, got %+v", resp)
+	}
+	escPassCookie := solveChallenge(string(resp.GetImmediateResponse().GetBody()), escalatedPassWorkBits, escalatedPassTTLSeconds)
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.51", map[string]string{"cookie": escPassCookie}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected solved 18-bit sa_pass cookie to allow shared-IP co-user through")
+	}
+
+	// Plain-probe IP receives 16-bit / 1-hour JS PoW challenge; solving it yields sa_pass that passes through.
 	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", nil))
 	imm = resp.GetImmediateResponse()
 	if imm == nil || imm.GetStatus().GetCode() != 403 {
 		t.Fatalf("expected 403 JS challenge for listed IP, got %+v", resp)
 	}
-	bodyStr := string(imm.GetBody())
-	if !strings.Contains(bodyStr, "Checking your browser") {
-		t.Fatalf("expected JS challenge HTML, got %q", bodyStr)
-	}
-	tokenMatch := regexp.MustCompile(`const t="([^"]+)"`).FindStringSubmatch(bodyStr)
-	if len(tokenMatch) != 2 {
-		t.Fatalf("could not extract challenge token from HTML")
-	}
-	token := tokenMatch[1]
-	var solvedNonce int
-	for n := 0; n < 200_000; n++ {
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s.%d", token, n)))
-		if strings.HasPrefix(hex.EncodeToString(sum[:]), passWorkPrefix) {
-			solvedNonce = n
-			break
-		}
-	}
-	passCookie := fmt.Sprintf("sa_pass=%s.%d", token, solvedNonce)
+	passCookie := solveChallenge(string(imm.GetBody()), passWorkBits, passTTLSeconds)
 	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": passCookie}))
 	if resp.GetImmediateResponse() != nil {
 		t.Fatalf("expected solved sa_pass cookie to allow listed IP through")
+	}
+
+	// 6b. Bumping the IP's block revision invalidates the previously solved sa_pass cookie.
+	mu.Lock()
+	cfg.BlockRevisions["203.0.113.50"] = 1766000200000
+	mu.Unlock()
+	store.Refresh(context.Background())
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": passCookie}))
+	if resp.GetImmediateResponse() == nil || !strings.Contains(string(resp.GetImmediateResponse().GetBody()), "Checking your browser") {
+		t.Fatalf("expected old sa_pass to be rejected after block revision bump, got %+v", resp)
+	}
+
+	// Re-solve at the new revision, then hit a decoy (even with spoofed Sec-Fetch-Site: cross-site).
+	passCookie2 := solveChallenge(string(resp.GetImmediateResponse().GetBody()), passWorkBits, passTTLSeconds)
+	decoyAfterPass := sendOne(makeReqHeaders("GET", "/.env", "app.example.com", "203.0.113.50", map[string]string{
+		"cookie":         passCookie2,
+		"sec-fetch-site": "cross-site",
+	}))
+	if decoyAfterPass.GetImmediateResponse() == nil || decoyAfterPass.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected decoy response when hitting /.env with sa_pass, got %+v", decoyAfterPass)
+	}
+	mu.Lock()
+	lastHit := decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if !lastHit.Passed {
+		t.Fatalf("expected Passed=true in DecoyRequest when request carried valid sa_pass")
+	}
+	// Very next request replaying passCookie2 is rejected with an escalated 18-bit / 15-minute challenge
+	// signed with the server-persisted BlockRevision.
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": passCookie2}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 403 {
+		t.Fatalf("expected immediate re-challenge after decoy hit with sa_pass, got %+v", resp)
+	}
+	coUserPass := solveChallenge(string(resp.GetImmediateResponse().GetBody()), escalatedPassWorkBits, escalatedPassTTLSeconds)
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": coUserPass}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected shared-IP co-user to pass escalated 18-bit check, got %+v", resp)
+	}
+	// After config refreshes with the same persisted revision, coUserPass must remain valid.
+	store.Refresh(context.Background())
+	resp = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", map[string]string{"cookie": coUserPass}))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("expected locally escalated sa_pass to stay valid after config refresh with persisted revision, got %+v", resp)
 	}
 
 	// 7. /robots.txt response body appending on 200 text/plain.

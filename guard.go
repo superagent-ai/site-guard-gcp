@@ -23,12 +23,16 @@ import (
 )
 
 const (
-	packageVersion   = "0.3.0"
-	scannerHeader    = "x-superagent-scanner"
-	passCookieName   = "sa_pass"
-	passTTLSeconds   = 24 * 60 * 60
-	passWorkPrefix   = "000"
-	maxAppendBodyLen = 500_000
+	packageVersion          = "0.4.0"
+	scannerHeader           = "x-superagent-scanner"
+	passCookieName          = "sa_pass"
+	passTTLSeconds          = 60 * 60
+	escalatedPassTTLSeconds = 15 * 60
+	passClearCookie         = "sa_pass=; Max-Age=0; Path=/; Secure; SameSite=Lax"
+	passWorkBits            = 16
+	escalatedPassWorkBits   = 18
+	maxLocalEscalations     = 5000
+	maxAppendBodyLen        = 500_000
 )
 
 var (
@@ -57,20 +61,25 @@ type AgentLures struct {
 
 // SiteConfig mirrors SiteGuardPackageConfig returned by GET /api/site-guard/v1/config.
 type SiteConfig struct {
-	Version       int         `json:"version"`
-	Enabled       bool        `json:"enabled"`
-	Mode          string      `json:"mode"` // "shadow" | "enforce"
-	Hostname      string      `json:"hostname"`
-	Decoys        []Decoy     `json:"decoys"`
-	Robots        *string     `json:"robots"`
-	AgentLures    *AgentLures `json:"agent_lures"`
-	ScannerSecret string      `json:"scanner_secret"`
-	Allowlist     []string    `json:"allowlist"`
-	Blocked       []string    `json:"blocked"`
-	Unblocked     []string    `json:"unblocked"`
+	Version              int              `json:"version"`
+	Enabled              bool             `json:"enabled"`
+	Mode                 string           `json:"mode"` // "shadow" | "enforce"
+	Hostname             string           `json:"hostname"`
+	Decoys               []Decoy          `json:"decoys"`
+	Robots               *string          `json:"robots"`
+	AgentLures           *AgentLures      `json:"agent_lures"`
+	ScannerSecret        string           `json:"scanner_secret"`
+	Allowlist            []string         `json:"allowlist"`
+	Blocked              []string         `json:"blocked"`
+	Escalated            []string         `json:"escalated,omitempty"`
+	BlockRevisions       map[string]int64 `json:"block_revisions,omitempty"`
+	PassWorkBits         int              `json:"pass_work_bits,omitempty"`
+	EscalatedPassWorkBit int              `json:"escalated_pass_work_bits,omitempty"`
+	Unblocked            []string         `json:"unblocked"`
 
 	parsedAllowlist []ipEntry
 	parsedBlocked   []ipEntry
+	parsedEscalated []ipEntry
 	parsedUnblocked []ipEntry
 }
 
@@ -129,10 +138,20 @@ func matchIPEntry(addr netip.Addr, ok bool, list []ipEntry) (string, bool) {
 
 // DecoyReply mirrors the response from POST /api/site-guard/v1/decoy.
 type DecoyReply struct {
-	Status    int               `json:"status"`
-	Headers   map[string]string `json:"headers"`
-	Body      string            `json:"body"`
-	SetCookie *string           `json:"set_cookie"`
+	Status        int               `json:"status"`
+	Headers       map[string]string `json:"headers"`
+	Body          string            `json:"body"`
+	SetCookie     *string           `json:"set_cookie"`
+	EscalateIP    bool              `json:"escalate_ip,omitempty"`
+	ClearPass     bool              `json:"clear_pass,omitempty"`
+	BlockRevision int64             `json:"block_revision,omitempty"`
+}
+
+type localEscalationEntry struct {
+	rev        int64
+	escalated  bool
+	recordedAt time.Time
+	expiresAt  time.Time
 }
 
 // ConfigStore fetches and caches Site Guard configuration from Superagent and
@@ -148,10 +167,11 @@ type ConfigStore struct {
 
 	requests atomic.Int64
 
-	mu      sync.RWMutex
-	cfg     *SiteConfig
-	expires time.Time
-	nowFn   func() time.Time
+	mu               sync.RWMutex
+	cfg              *SiteConfig
+	expires          time.Time
+	localEscalations map[netip.Prefix]localEscalationEntry
+	nowFn            func() time.Time
 }
 
 func NewConfigStore(
@@ -176,9 +196,94 @@ func NewConfigStore(
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
-		logger: logger,
-		nowFn:  time.Now,
+		logger:           logger,
+		localEscalations: make(map[netip.Prefix]localEscalationEntry),
+		nowFn:            time.Now,
 	}
+}
+
+func visitorPrefix(addr netip.Addr) netip.Prefix {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 32)
+	}
+	return netip.PrefixFrom(addr, 64).Masked()
+}
+
+func visitorEntryString(addr netip.Addr) string {
+	p := visitorPrefix(addr)
+	if p.Addr().Is4() {
+		return p.Addr().String()
+	}
+	return p.String()
+}
+
+func (s *ConfigStore) RecordLocalEscalation(addr netip.Addr, ok bool, persistedRev int64, escalate bool) {
+	if !ok || (persistedRev <= 0 && !escalate) {
+		return
+	}
+	prefix := visitorPrefix(addr)
+	now := s.nowFn()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, exists := s.localEscalations[prefix]
+	if len(s.localEscalations) >= maxLocalEscalations && !exists {
+		for k, v := range s.localEscalations {
+			if !now.Before(v.expiresAt) {
+				delete(s.localEscalations, k)
+			}
+		}
+		if len(s.localEscalations) >= maxLocalEscalations {
+			var oldestKey netip.Prefix
+			var oldestTime time.Time
+			first := true
+			for k, v := range s.localEscalations {
+				if first || v.recordedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.recordedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(s.localEscalations, oldestKey)
+			}
+		}
+	}
+	// Use only the server-persisted revision so passes minted here stay valid
+	// across other instances and after the next config refresh.
+	nextRev := prev.rev
+	if persistedRev > nextRev {
+		nextRev = persistedRev
+	}
+	s.localEscalations[prefix] = localEscalationEntry{
+		rev:        nextRev,
+		escalated:  prev.escalated || escalate,
+		recordedAt: now,
+		expiresAt:  now.Add(s.ttl),
+	}
+}
+
+func (s *ConfigStore) LocalEscalation(addr netip.Addr, ok bool) (localEscalationEntry, bool) {
+	if !ok {
+		return localEscalationEntry{}, false
+	}
+	prefix := visitorPrefix(addr)
+	now := s.nowFn()
+	s.mu.RLock()
+	entry, exists := s.localEscalations[prefix]
+	s.mu.RUnlock()
+	if !exists {
+		return localEscalationEntry{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		s.mu.Lock()
+		if cur, still := s.localEscalations[prefix]; still && !now.Before(cur.expiresAt) {
+			delete(s.localEscalations, prefix)
+		}
+		s.mu.Unlock()
+		return localEscalationEntry{}, false
+	}
+	return entry, true
 }
 
 func (s *ConfigStore) Now() time.Time {
@@ -228,6 +333,7 @@ func (s *ConfigStore) Refresh(ctx context.Context) {
 	if s.siteKey == "" {
 		return
 	}
+	fetchedAt := s.nowFn()
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
@@ -259,6 +365,7 @@ func (s *ConfigStore) Refresh(ctx context.Context) {
 		s.mu.Lock()
 		s.cfg = nil
 		s.expires = s.nowFn().Add(s.ttl)
+		clear(s.localEscalations)
 		s.mu.Unlock()
 		s.logger.Warn("Site Guard site key rejected (401); failing open")
 		return
@@ -275,11 +382,18 @@ func (s *ConfigStore) Refresh(ctx context.Context) {
 	}
 	next.parsedAllowlist = parseIPList(next.Allowlist)
 	next.parsedBlocked = parseIPList(next.Blocked)
+	next.parsedEscalated = parseIPList(next.Escalated)
 	next.parsedUnblocked = parseIPList(next.Unblocked)
 
+	now := s.nowFn()
 	s.mu.Lock()
 	s.cfg = &next
-	s.expires = s.nowFn().Add(s.ttl)
+	s.expires = now.Add(s.ttl)
+	for k, v := range s.localEscalations {
+		if v.recordedAt.Before(fetchedAt) || !now.Before(v.expiresAt) {
+			delete(s.localEscalations, k)
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -294,6 +408,7 @@ type DecoyRequest struct {
 	UserAgent     *string `json:"user_agent"`
 	Authorization *string `json:"authorization"`
 	Trip          *string `json:"trip"`
+	Passed        bool    `json:"passed,omitempty"`
 	Scanner       bool    `json:"scanner"`
 }
 
@@ -335,13 +450,41 @@ func (s *ConfigStore) FetchDecoy(ctx context.Context, payload DecoyRequest) (*De
 	return &reply, nil
 }
 
-func (s *ConfigStore) passHMAC(entry string, expires int64) string {
+func validWorkBits(bits int, fallback int) int {
+	if bits >= 12 && bits <= 22 {
+		return bits
+	}
+	return fallback
+}
+
+func hasLeadingZeroBits(sum [32]byte, bits int) bool {
+	full := bits / 8
+	for i := 0; i < full; i++ {
+		if sum[i] != 0 {
+			return false
+		}
+	}
+	rem := bits % 8
+	return rem == 0 || sum[full] < byte(1<<(8-rem))
+}
+
+func blockRevision(cfg *SiteConfig, entry string) int64 {
+	if cfg == nil || cfg.BlockRevisions == nil {
+		return 0
+	}
+	if rev := cfg.BlockRevisions[entry]; rev > 0 {
+		return rev
+	}
+	return 0
+}
+
+func (s *ConfigStore) passHMAC(entry string, rev int64, bits int, expires int64) string {
 	mac := hmac.New(sha256.New, []byte("superagent-pass:"+s.siteKey))
-	fmt.Fprintf(mac, "%s|%d", entry, expires)
+	fmt.Fprintf(mac, "%s|%d|%d|%d", entry, rev, bits, expires)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *ConfigStore) hasValidPassCookie(cookieHeader string, entry string) bool {
+func (s *ConfigStore) hasValidPassCookie(cookieHeader string, entry string, rev int64, bits int, ttl int64) bool {
 	m := passCookieRe.FindStringSubmatch(cookieHeader)
 	if len(m) != 4 {
 		return false
@@ -351,31 +494,30 @@ func (s *ConfigStore) hasValidPassCookie(cookieHeader string, entry string) bool
 		return false
 	}
 	now := s.nowFn().Unix()
-	if expires <= now || expires > now+passTTLSeconds+60 {
+	if expires <= now || expires > now+ttl+60 {
 		return false
 	}
-	expectedSig := s.passHMAC(entry, expires)
+	expectedSig := s.passHMAC(entry, rev, bits, expires)
 	if !hmac.Equal([]byte(m[2]), []byte(expectedSig)) {
 		return false
 	}
 	sum := sha256.Sum256([]byte(m[1] + "." + m[2] + "." + m[3]))
-	return strings.HasPrefix(hex.EncodeToString(sum[:]), passWorkPrefix)
+	return hasLeadingZeroBits(sum, bits)
 }
 
-func (s *ConfigStore) buildChallengeHTML(entry string) (html string, csp string) {
-	expires := s.nowFn().Unix() + passTTLSeconds
-	token := fmt.Sprintf("%d.%s", expires, s.passHMAC(entry, expires))
+func (s *ConfigStore) buildChallengeHTML(entry string, rev int64, bits int, ttl int64) (html string, csp string) {
+	expires := s.nowFn().Unix() + ttl
+	token := fmt.Sprintf("%d.%s", expires, s.passHMAC(entry, rev, bits, expires))
 	var nonceBytes [16]byte
 	_, _ = rand.Read(nonceBytes[:])
 	scriptNonce := hex.EncodeToString(nonceBytes[:])
 	tokenJSON, _ := json.Marshal(token)
-	workJSON, _ := json.Marshal(passWorkPrefix)
 	script := fmt.Sprintf(
-		`(async()=>{const t=%s,e=new TextEncoder();for(let n=0;;n++){const h=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",e.encode(t+"."+n))),b=>b.toString(16).padStart(2,"0")).join("");if(h.startsWith(%s)){document.cookie="%s="+t+"."+n+"; Max-Age=%d; Path=/; Secure; SameSite=Lax";location.reload();return}}})();`,
+		`(async()=>{const t=%s,e=new TextEncoder(),b=%d,f=b>>3,m=1<<(8-(b&7)),B=64,ok=a=>{for(let i=0;i<f;i++)if(a[i])return 0;return(b&7)?a[f]<m:1};for(let n=0;;n+=B){const hs=await Promise.all(Array.from({length:B},(_,i)=>crypto.subtle.digest("SHA-256",e.encode(t+"."+(n+i)))));for(let i=0;i<B;i++)if(ok(new Uint8Array(hs[i]))){document.cookie="%s="+t+"."+(n+i)+"; Max-Age=%d; Path=/; Secure; SameSite=Lax";location.reload();return}}})();`,
 		string(tokenJSON),
-		string(workJSON),
+		bits,
 		passCookieName,
-		passTTLSeconds,
+		ttl,
 	)
 	html = fmt.Sprintf(`<!doctype html>
 <html lang="en">

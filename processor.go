@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -30,8 +31,10 @@ func NewProcessor(store *ConfigStore, logger *slog.Logger) *Processor {
 }
 
 type pendingDecoyCheck struct {
-	decoy   *Decoy
-	payload DecoyRequest
+	decoy      *Decoy
+	payload    DecoyRequest
+	clientAddr netip.Addr
+	hasIP      bool
 }
 
 type streamState struct {
@@ -265,6 +268,7 @@ func (p *Processor) handleRequestHeaders(
 	sanctioned := scanner || allowlisted
 	cookieHeader := headers["cookie"]
 	trip := extractTripCookie(cookieHeader)
+	passedChallenge := false
 
 	if cfg.Mode == "enforce" && !sanctioned {
 		_, unblocked := matchIPEntry(clientAddr, hasIP, cfg.parsedUnblocked)
@@ -279,20 +283,42 @@ func (p *Processor) handleRequestHeaders(
 				method,
 			)
 		}
-		if entry, blocked := matchIPEntry(clientAddr, hasIP, cfg.parsedBlocked); blocked {
-			if !p.store.hasValidPassCookie(cookieHeader, entry) {
-				html, csp := p.store.buildChallengeHTML(entry)
-				return immediateResponse(
-					http.StatusForbidden,
-					[]*corev3.HeaderValueOption{
-						makeHeader("content-type", "text/html; charset=utf-8", false),
-						makeHeader("cache-control", "no-store", false),
-						makeHeader("x-robots-tag", "noindex", false),
-						makeHeader("content-security-policy", csp, false),
-					},
-					[]byte(html),
-					method,
-				)
+		if !unblocked {
+			local, hasLocal := p.store.LocalEscalation(clientAddr, hasIP)
+			entry, blocked := matchIPEntry(clientAddr, hasIP, cfg.parsedBlocked)
+			if !blocked && hasLocal && local.escalated && hasIP {
+				entry = visitorEntryString(clientAddr)
+				blocked = true
+			}
+			if blocked {
+				var configRev int64
+				if _, inConfig := matchIPEntry(clientAddr, hasIP, cfg.parsedBlocked); inConfig {
+					configRev = blockRevision(cfg, entry)
+				}
+				rev := max(configRev, local.rev)
+				_, inEscalated := matchIPEntry(clientAddr, hasIP, cfg.parsedEscalated)
+				isEscalated := (hasLocal && local.escalated) || inEscalated
+				bits := validWorkBits(cfg.PassWorkBits, passWorkBits)
+				ttl := int64(passTTLSeconds)
+				if isEscalated {
+					bits = validWorkBits(cfg.EscalatedPassWorkBit, escalatedPassWorkBits)
+					ttl = int64(escalatedPassTTLSeconds)
+				}
+				if !p.store.hasValidPassCookie(cookieHeader, entry, rev, bits, ttl) {
+					html, csp := p.store.buildChallengeHTML(entry, rev, bits, ttl)
+					return immediateResponse(
+						http.StatusForbidden,
+						[]*corev3.HeaderValueOption{
+							makeHeader("content-type", "text/html; charset=utf-8", false),
+							makeHeader("cache-control", "no-store", false),
+							makeHeader("x-robots-tag", "noindex", false),
+							makeHeader("content-security-policy", csp, false),
+						},
+						[]byte(html),
+						method,
+					)
+				}
+				passedChallenge = true
 			}
 		}
 	}
@@ -361,6 +387,7 @@ func (p *Processor) handleRequestHeaders(
 		UserAgent:     uaPtr,
 		Authorization: authPtr,
 		Trip:          tripPtr,
+		Passed:        passedChallenge,
 		Scanner:       scanner,
 	}
 
@@ -376,11 +403,16 @@ func (p *Processor) handleRequestHeaders(
 			(isOriginFirst(decoy.Response) && method != http.MethodGet && method != http.MethodHead) ||
 			(decoy.Match == "prefix" && !isDecoyRoot(decoy, pathname)))
 	if checkOrigin {
-		state.pendingDecoy = &pendingDecoyCheck{decoy: decoy, payload: payload}
+		state.pendingDecoy = &pendingDecoyCheck{
+			decoy:      decoy,
+			payload:    payload,
+			clientAddr: clientAddr,
+			hasIP:      hasIP,
+		}
 		return continueRequestHeaders(nil)
 	}
 
-	if resp := p.serveDecoy(stream.Context(), decoy, payload, method); resp != nil {
+	if resp := p.serveDecoy(stream.Context(), decoy, payload, clientAddr, hasIP, method); resp != nil {
 		return resp
 	}
 	return continueRequestHeaders(nil)
@@ -390,6 +422,8 @@ func (p *Processor) serveDecoy(
 	ctx context.Context,
 	decoy *Decoy,
 	payload DecoyRequest,
+	clientAddr netip.Addr,
+	hasIP bool,
 	method string,
 ) *extprocv3.ProcessingResponse {
 	reply, err := p.store.FetchDecoy(ctx, payload)
@@ -397,12 +431,15 @@ func (p *Processor) serveDecoy(
 		p.logger.Warn("decoy fetch failed; failing open", "decoy_id", decoy.ID, "error", err)
 		return nil
 	}
+	if (reply.EscalateIP || reply.BlockRevision > 0) && hasIP {
+		p.store.RecordLocalEscalation(clientAddr, hasIP, reply.BlockRevision, reply.EscalateIP)
+	}
 
 	status := reply.Status
 	if status == 0 {
 		status = http.StatusOK
 	}
-	respHeaders := make([]*corev3.HeaderValueOption, 0, len(reply.Headers)+2)
+	respHeaders := make([]*corev3.HeaderValueOption, 0, len(reply.Headers)+3)
 	hasCacheControl := false
 	for k, v := range reply.Headers {
 		if strings.EqualFold(k, "cache-control") {
@@ -415,6 +452,9 @@ func (p *Processor) serveDecoy(
 	}
 	if reply.SetCookie != nil && *reply.SetCookie != "" {
 		respHeaders = append(respHeaders, makeHeader("set-cookie", *reply.SetCookie, true))
+	}
+	if reply.ClearPass || (reply.EscalateIP && payload.Passed) {
+		respHeaders = append(respHeaders, makeHeader("set-cookie", passClearCookie, true))
 	}
 	return immediateResponse(status, respHeaders, []byte(reply.Body), method)
 }
@@ -431,7 +471,7 @@ func (p *Processor) handleResponseHeaders(
 		pending := state.pendingDecoy
 		state.pendingDecoy = nil
 		if originHasNothing(statusCode, contentType, pending.decoy) {
-			if resp := p.serveDecoy(stream.Context(), pending.decoy, pending.payload, state.method); resp != nil {
+			if resp := p.serveDecoy(stream.Context(), pending.decoy, pending.payload, pending.clientAddr, pending.hasIP, state.method); resp != nil {
 				return resp
 			}
 		}
