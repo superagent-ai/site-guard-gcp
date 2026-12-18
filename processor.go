@@ -211,7 +211,6 @@ func (p *Processor) handleRequestHeaders(
 	if cfg == nil || !cfg.Enabled {
 		return continueRequestHeaders(nil)
 	}
-	p.store.IncRequests()
 
 	headers := headerMap(rh.GetHeaders())
 	attrs := extractAttributes(req.GetAttributes())
@@ -323,10 +322,15 @@ func (p *Processor) handleRequestHeaders(
 		}
 	}
 
+	// Only count requests that pass through to the origin (including
+	// /robots.txt and /llms.txt); traffic Site Guard blocks, challenges, or
+	// answers with a decoy is never billed.
+	//
 	// For /robots.txt and /llms.txt (Chain 1), ask origin for uncompressed text
 	// so RESPONSE_BODY can cleanly append lures.
 	if (method == http.MethodGet || method == http.MethodHead) &&
 		pathname == "/robots.txt" && cfg.Robots != nil && *cfg.Robots != "" {
+		p.store.IncRequests()
 		state.lureFile = "robots"
 		return continueRequestHeaders(&extprocv3.HeaderMutation{
 			SetHeaders: []*corev3.HeaderValueOption{
@@ -336,6 +340,7 @@ func (p *Processor) handleRequestHeaders(
 	}
 	if (method == http.MethodGet || method == http.MethodHead) &&
 		pathname == "/llms.txt" && cfg.AgentLures != nil && cfg.AgentLures.LLMS != "" {
+		p.store.IncRequests()
 		state.lureFile = "llms"
 		return continueRequestHeaders(&extprocv3.HeaderMutation{
 			SetHeaders: []*corev3.HeaderValueOption{
@@ -350,12 +355,14 @@ func (p *Processor) handleRequestHeaders(
 		decoy = matchDecoyEvasion(cfg.Decoys, pathname)
 	}
 	if decoy == nil {
+		p.store.IncRequests()
 		return continueRequestHeaders(nil)
 	}
 	evasion := exact == nil
 	authHeader := headers["authorization"]
 	tokened := carriesDecoyToken(decoy, authHeader)
 	if decoy.TokenOnly && !tokened {
+		p.store.IncRequests()
 		return continueRequestHeaders(nil)
 	}
 
@@ -415,6 +422,7 @@ func (p *Processor) handleRequestHeaders(
 	if resp := p.serveDecoy(stream.Context(), decoy, payload, clientAddr, hasIP, method); resp != nil {
 		return resp
 	}
+	p.store.IncRequests()
 	return continueRequestHeaders(nil)
 }
 
@@ -475,6 +483,7 @@ func (p *Processor) handleResponseHeaders(
 				return resp
 			}
 		}
+		p.store.IncRequests()
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 				ResponseHeaders: &extprocv3.HeadersResponse{},

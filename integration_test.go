@@ -578,13 +578,72 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 		t.Fatalf("expected 403 challenge when real client IP is second-to-last in XFF despite spoofed allowlist IP first, got %+v", resp)
 	}
 
-	// 10. Refresh reports non-zero monotonic request count to Superagent.
+	// 10. Billing counter excludes blocked, challenged, and decoy-served traffic,
+	// while counting requests that actually pass through to the origin.
+	before := store.requests.Load()
+	// Blocked (sa_trip cookie) -> +0
+	_ = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "192.0.2.99", map[string]string{"cookie": "sa_trip=blk"}))
+	// Challenged (listed IP without sa_pass) -> +0
+	_ = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "203.0.113.50", nil))
+	// Direct decoy hit (/.env) -> +0
+	_ = sendOne(makeReqHeaders("GET", "/.env", "app.example.com", "192.0.2.99", nil))
+	// Origin-checked prefix decoy where origin returns 404 (decoy served) -> +0
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (missing prefix): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("GET", "/internal-admin/missing", "app.example.com", "192.0.2.99", nil))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("404")},
+				}},
+			},
+		},
+	})
+	missingResp, err := stream.Recv()
+	if err != nil || missingResp.GetImmediateResponse() == nil {
+		t.Fatalf("expected decoy response on 404 prefix path, got %+v (err=%v)", missingResp, err)
+	}
+	_ = stream.CloseSend()
+	if got := store.requests.Load(); got != before {
+		t.Fatalf("blocked/challenged/decoy traffic must not increment request billing counter: before=%d after=%d", before, got)
+	}
+
+	// Origin-checked prefix path where origin returns 200 -> +1
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (real prefix): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("GET", "/internal-admin/real", "app.example.com", "192.0.2.99", nil))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "content-type", RawValue: []byte("text/html")},
+				}},
+			},
+		},
+	})
+	_, _ = stream.Recv()
+	_ = stream.CloseSend()
+	// Normal origin request -> +1
+	_ = sendOne(makeReqHeaders("GET", "/pricing", "app.example.com", "192.0.2.99", nil))
+	if got := store.requests.Load(); got != before+2 {
+		t.Fatalf("expected +2 billable origin requests, before=%d after=%d", before, got)
+	}
+
+	// Refresh reports the monotonic billable request count to Superagent.
 	store.Refresh(context.Background())
 	mu.Lock()
 	reported, err := strconv.Atoi(lastReportedRequests)
 	mu.Unlock()
-	if err != nil || reported < 10 {
-		t.Fatalf("expected >=10 reported requests, got %q (err=%v)", lastReportedRequests, err)
+	if err != nil || int64(reported) != before+2 {
+		t.Fatalf("expected reported requests=%d, got %q (err=%v)", before+2, lastReportedRequests, err)
 	}
 
 	// 11. HTTP /healthz endpoint answers 200 ok for container health probes.
