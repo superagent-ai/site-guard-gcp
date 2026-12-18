@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	packageVersion          = "0.4.1"
+	packageVersion          = "0.4.2"
 	scannerHeader           = "x-superagent-scanner"
 	passCookieName          = "sa_pass"
 	passTTLSeconds          = 60 * 60
