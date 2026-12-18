@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -34,6 +36,22 @@ func envIntOrDefault(key string, fallback int) int {
 	return fallback
 }
 
+func newHealthMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("ok\n"))
+		}
+	})
+	return mux
+}
+
 func main() {
 	level := slog.LevelInfo
 	if strings.EqualFold(os.Getenv("LOG_LEVEL"), "debug") {
@@ -42,6 +60,7 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
 	port := envOrDefault("PORT", "8080")
+	healthPort := envOrDefault("HEALTH_PORT", "8081")
 	baseURL := envOrDefault("SUPERAGENT_URL", "https://www.superagent.sh")
 	siteKey := strings.TrimSpace(os.Getenv("SUPERAGENT_SITE_KEY"))
 	ttl := time.Duration(envIntOrDefault("CONFIG_TTL_SECONDS", 60)) * time.Second
@@ -68,10 +87,32 @@ func main() {
 	healthSrv.SetServingStatus(extprocv3.ExternalProcessor_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(grpcServer, healthSrv)
 
+	var httpHealth *http.Server
+	if healthPort != "0" && !strings.EqualFold(healthPort, "false") && healthPort != port {
+		if hLis, hErr := net.Listen("tcp", ":"+healthPort); hErr != nil {
+			logger.Warn("failed to bind HTTP health port; continuing with gRPC only", "health_port", healthPort, "error", hErr)
+		} else {
+			httpHealth = &http.Server{
+				Handler:           newHealthMux(),
+				ReadHeaderTimeout: 5 * time.Second,
+			}
+			go func() {
+				if err := httpHealth.Serve(hLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Warn("HTTP health server stopped", "error", err)
+				}
+			}()
+		}
+	}
+
 	go func() {
 		<-ctx.Done()
 		logger.Info("shutting down Site Guard GCP callout server")
 		healthSrv.Shutdown()
+		if httpHealth != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = httpHealth.Shutdown(shutCtx)
+			cancel()
+		}
 		done := make(chan struct{})
 		go func() {
 			grpcServer.GracefulStop()
@@ -86,6 +127,7 @@ func main() {
 
 	logger.Info("starting Site Guard GCP callout server",
 		"port", port,
+		"health_port", healthPort,
 		"superagent_url", baseURL,
 		"instance_id", instanceID,
 		"config_ttl_s", int(ttl.Seconds()),

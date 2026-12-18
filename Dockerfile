@@ -13,5 +13,6 @@ LABEL org.opencontainers.image.description="Superagent Site Guard Service Extens
 LABEL org.opencontainers.image.licenses="MIT"
 COPY --from=builder /out/site-guard-gcp /site-guard-gcp
 ENV PORT=8080
-EXPOSE 8080
+ENV HEALTH_PORT=8081
+EXPOSE 8080 8081
 ENTRYPOINT ["/site-guard-gcp"]

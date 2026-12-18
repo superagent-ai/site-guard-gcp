@@ -586,4 +586,17 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 	if err != nil || reported < 10 {
 		t.Fatalf("expected >=10 reported requests, got %q (err=%v)", lastReportedRequests, err)
 	}
+
+	// 11. HTTP /healthz endpoint answers 200 ok for container health probes.
+	healthSrv := httptest.NewServer(newHealthMux())
+	defer healthSrv.Close()
+	hResp, err := http.Get(healthSrv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer hResp.Body.Close()
+	hBody, _ := io.ReadAll(hResp.Body)
+	if hResp.StatusCode != http.StatusOK || string(hBody) != "ok\n" {
+		t.Fatalf("unexpected /healthz response: status=%d body=%q", hResp.StatusCode, string(hBody))
+	}
 }
