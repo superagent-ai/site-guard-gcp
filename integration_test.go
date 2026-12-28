@@ -112,8 +112,10 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 		Hostname: "app.example.com",
 		Decoys: []Decoy{
 			{ID: "env", Path: "/.env", Match: "exact", Group: "scanner", Severity: "challenge", Response: "env"},
-			{ID: "admin", Path: "/internal-admin", Match: "prefix", Group: "lure", Severity: "block", Response: "admin"},
+			{ID: "admin", Path: "/internal-admin", Match: "prefix", Group: "lure", Severity: "block", Response: "admin_login"},
 			{ID: "mcp_root", Path: "/mcp", Match: "exact", Group: "scanner", Severity: "challenge", Response: "mcp"},
+			{ID: "graphql", Path: "/graphql", Match: "exact", Group: "scanner", Severity: "challenge", Response: "graphql"},
+			{ID: "debug_json", Path: "/api/debug/config", Match: "exact", Group: "scanner", Severity: "challenge", Response: "debug_json"},
 			{ID: "internal_api", Path: "/api/internal", Match: "prefix", Group: "scanner", Severity: "block", Response: "internal_api", TokenOnly: true},
 		},
 		Robots:        &robotsSnippet,
@@ -712,5 +714,240 @@ func TestSiteGuardGCPCalloutEndToEnd(t *testing.T) {
 	}
 	if store.requests.Load() != beforeBypass {
 		t.Fatalf("origin-check probe must not increment billable requests: before=%d after=%d", beforeBypass, store.requests.Load())
+	}
+
+	// 15. Interactive POST /mcp (origin-first) buffers multi-chunk JSON-RPC body and forwards it on origin 405.
+	mcpRPC := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (POST /mcp): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.20", map[string]string{
+		"content-type":   "application/json; charset=utf-8",
+		"origin":         "https://app.example.com",
+		"sec-fetch-site": "same-origin",
+	}))
+	rhResp, err = stream.Recv()
+	if err != nil || rhResp.GetImmediateResponse() != nil {
+		t.Fatalf("expected CONTINUE for origin-first POST /mcp headers, got %+v (err=%v)", rhResp, err)
+	}
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(mcpRPC[:20]), EndOfStream: false},
+		},
+	})
+	if bResp, err := stream.Recv(); err != nil || bResp.GetImmediateResponse() != nil {
+		t.Fatalf("expected BodyResponse CONTINUE for chunk 1, got %+v (err=%v)", bResp, err)
+	}
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(mcpRPC[20:]), EndOfStream: true},
+		},
+	})
+	if bResp, err := stream.Recv(); err != nil || bResp.GetImmediateResponse() != nil {
+		t.Fatalf("expected BodyResponse CONTINUE for chunk 2, got %+v (err=%v)", bResp, err)
+	}
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("405")},
+					{Key: "content-type", RawValue: []byte("text/plain")},
+				}},
+			},
+		},
+	})
+	mcpResp, err := stream.Recv()
+	if err != nil || mcpResp.GetImmediateResponse() == nil || mcpResp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy for POST /mcp after 405, got %+v (err=%v)", mcpResp, err)
+	}
+	_ = stream.CloseSend()
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.DecoyID != "mcp_root" || lastHit.Body == nil || *lastHit.Body != mcpRPC {
+		t.Fatalf("expected forwarded MCP body %q, got %+v", mcpRPC, lastHit)
+	}
+	if lastHit.ContentType == nil || *lastHit.ContentType != "application/json; charset=utf-8" ||
+		lastHit.Origin == nil || *lastHit.Origin != "https://app.example.com" ||
+		lastHit.SecFetchSite == nil || *lastHit.SecFetchSite != "same-origin" {
+		t.Fatalf("expected CSRF metadata forwarded on POST /mcp, got %+v", lastHit)
+	}
+
+	// 16. Tokened POST /mcp serves decoy immediately upon RequestBody EndOfStream with body + auth.
+	tokenedCall := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_secrets"}}`
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (tokened POST /mcp): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.21", map[string]string{
+		"authorization": fakeToken,
+		"content-type":  "application/json",
+	}))
+	rhResp, err = stream.Recv()
+	if err != nil || rhResp.GetImmediateResponse() != nil {
+		t.Fatalf("expected tokened POST /mcp to wait for RequestBody, got %+v (err=%v)", rhResp, err)
+	}
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(tokenedCall), EndOfStream: true},
+		},
+	})
+	tokResp, err := stream.Recv()
+	if err != nil || tokResp.GetImmediateResponse() == nil || tokResp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy on tokened POST /mcp body completion, got %+v (err=%v)", tokResp, err)
+	}
+	_ = stream.CloseSend()
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.Body == nil || *lastHit.Body != tokenedCall || lastHit.Authorization == nil || *lastHit.Authorization != fakeToken {
+		t.Fatalf("expected tokened POST /mcp to forward both body and authorization, got %+v", lastHit)
+	}
+
+	// 17. Cross-site text/plain POST /mcp must NOT capture or forward body (CSRF guard).
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (CSRF POST /mcp): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.22", map[string]string{
+		"content-type":   "text/plain",
+		"origin":         "https://evil.example",
+		"sec-fetch-site": "cross-site",
+	}))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(tokenedCall), EndOfStream: true},
+		},
+	})
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("404")},
+					{Key: "content-type", RawValue: []byte("text/html")},
+				}},
+			},
+		},
+	})
+	csrfResp, err := stream.Recv()
+	if err != nil || csrfResp.GetImmediateResponse() == nil {
+		t.Fatalf("expected decoy response for cross-site POST /mcp, got %+v (err=%v)", csrfResp, err)
+	}
+	_ = stream.CloseSend()
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.Body != nil {
+		t.Fatalf("cross-site text/plain POST /mcp must not forward body, got %q", *lastHit.Body)
+	}
+	if lastHit.Origin == nil || *lastHit.Origin != "https://evil.example" || lastHit.SecFetchSite == nil || *lastHit.SecFetchSite != "cross-site" {
+		t.Fatalf("expected cross-site headers to still be reported, got %+v", lastHit)
+	}
+
+	// 18. Oversized (>8 KiB) POST /mcp body is dropped safely to nil.
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (oversized POST /mcp): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("POST", "/mcp", "app.example.com", "192.0.2.23", map[string]string{
+		"content-type": "application/json",
+	}))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(strings.Repeat("x", 9000)), EndOfStream: true},
+		},
+	})
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("405")},
+				}},
+			},
+		},
+	})
+	_, _ = stream.Recv()
+	_ = stream.CloseSend()
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.Body != nil {
+		t.Fatalf("oversized POST /mcp body must be dropped to nil, got %d bytes", len(*lastHit.Body))
+	}
+
+	// 19. POST /graphql treats origin JSON 404 as real API and 405 as decoy with introspection body.
+	gqlBody := `{"query":"{ __schema { types { name } } }"}`
+	rh, respHdr = sendWithOriginResp(makeReqHeaders("POST", "/graphql", "app.example.com", "192.0.2.24", map[string]string{
+		"content-type": "application/json",
+	}), 404, "application/json")
+	if rh.GetImmediateResponse() != nil || respHdr.GetImmediateResponse() != nil {
+		t.Fatalf("POST /graphql with origin JSON 404 must pass through as real API")
+	}
+	stream, err = client.Process(context.Background())
+	if err != nil {
+		t.Fatalf("open stream (POST /graphql): %v", err)
+	}
+	_ = stream.Send(makeReqHeaders("POST", "/graphql", "app.example.com", "192.0.2.24", map[string]string{
+		"content-type": "application/json",
+	}))
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestBody{
+			RequestBody: &extprocv3.HttpBody{Body: []byte(gqlBody), EndOfStream: true},
+		},
+	})
+	_, _ = stream.Recv()
+	_ = stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":status", RawValue: []byte("405")},
+				}},
+			},
+		},
+	})
+	gqlResp, err := stream.Recv()
+	if err != nil || gqlResp.GetImmediateResponse() == nil || gqlResp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy for POST /graphql after 405, got %+v (err=%v)", gqlResp, err)
+	}
+	_ = stream.CloseSend()
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.DecoyID != "graphql" || lastHit.Body == nil || *lastHit.Body != gqlBody {
+		t.Fatalf("expected forwarded GraphQL body %q, got %+v", gqlBody, lastHit)
+	}
+
+	// 20. debug_json forwards Authorization header for canary token detection.
+	resp = sendOne(makeReqHeaders("GET", "/api/debug/config", "app.example.com", "192.0.2.25", map[string]string{
+		"authorization": fakeToken,
+	}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy for debug_json, got %+v", resp)
+	}
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.DecoyID != "debug_json" || lastHit.Authorization == nil || *lastHit.Authorization != fakeToken {
+		t.Fatalf("expected debug_json to forward Authorization header, got %+v", lastHit)
+	}
+
+	// 21. admin_login POST never captures or forwards body.
+	resp = sendOne(makeReqHeaders("POST", "/internal-admin", "app.example.com", "192.0.2.26", map[string]string{
+		"content-type": "application/json",
+	}))
+	if resp.GetImmediateResponse() == nil || resp.GetImmediateResponse().GetStatus().GetCode() != 200 {
+		t.Fatalf("expected immediate 200 decoy on admin_login root POST without waiting for body, got %+v", resp)
+	}
+	mu.Lock()
+	lastHit = decoyHits[len(decoyHits)-1]
+	mu.Unlock()
+	if lastHit.Body != nil {
+		t.Fatalf("admin_login POST must never forward body, got %+v", lastHit)
 	}
 }

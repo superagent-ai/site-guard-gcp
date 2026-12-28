@@ -31,22 +31,26 @@ func NewProcessor(store *ConfigStore, logger *slog.Logger) *Processor {
 }
 
 type pendingDecoyCheck struct {
-	decoy      *Decoy
-	payload    DecoyRequest
-	clientAddr netip.Addr
-	hasIP      bool
+	decoy           *Decoy
+	payload         DecoyRequest
+	clientAddr      netip.Addr
+	hasIP           bool
+	captureBody     bool
+	immediateOnBody bool
 }
 
 type streamState struct {
-	method         string
-	pathname       string
-	lureFile       string // "robots" | "llms" | ""
-	cfg            *SiteConfig
-	pendingDecoy   *pendingDecoyCheck
-	originBypass   bool
-	appendMode     bool
-	responseBuffer bytes.Buffer
-	overflowed     bool
+	method                string
+	pathname              string
+	lureFile              string // "robots" | "llms" | ""
+	cfg                   *SiteConfig
+	pendingDecoy          *pendingDecoyCheck
+	originBypass          bool
+	appendMode            bool
+	requestBodyBuffer     bytes.Buffer
+	requestBodyOverflowed bool
+	responseBuffer        bytes.Buffer
+	overflowed            bool
 }
 
 func (p *Processor) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
@@ -71,11 +75,7 @@ func (p *Processor) Process(stream extprocv3.ExternalProcessor_ProcessServer) er
 		case *extprocv3.ProcessingRequest_ResponseBody:
 			resp = p.handleResponseBody(r.ResponseBody, &state)
 		case *extprocv3.ProcessingRequest_RequestBody:
-			resp = &extprocv3.ProcessingResponse{
-				Response: &extprocv3.ProcessingResponse_RequestBody{
-					RequestBody: &extprocv3.BodyResponse{},
-				},
-			}
+			resp = p.handleRequestBody(stream, r.RequestBody, &state)
 		default:
 			resp = &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -374,7 +374,7 @@ func (p *Processor) handleRequestHeaders(
 	}
 
 	fullURL := scheme + "://" + authority + rawPath
-	var ipPtr, countryPtr, uaPtr, authPtr, tripPtr *string
+	var ipPtr, countryPtr, uaPtr, authPtr, tripPtr, ctPtr, originPtr, sfsPtr *string
 	if clientIP != "" {
 		ipPtr = &clientIP
 	}
@@ -384,11 +384,23 @@ func (p *Processor) handleRequestHeaders(
 	if ua := headers["user-agent"]; ua != "" {
 		uaPtr = &ua
 	}
-	if (decoy.Response == "internal_api" || decoy.Response == "mcp") && authHeader != "" {
+	if isTokenResponse(decoy.Response) && authHeader != "" {
 		authPtr = &authHeader
 	}
 	if trip != "" {
 		tripPtr = &trip
+	}
+	contentType := headers["content-type"]
+	if contentType != "" {
+		ctPtr = &contentType
+	}
+	originHeader := headers["origin"]
+	if originHeader != "" {
+		originPtr = &originHeader
+	}
+	secFetchSite := headers["sec-fetch-site"]
+	if secFetchSite != "" {
+		sfsPtr = &secFetchSite
 	}
 
 	payload := DecoyRequest{
@@ -400,9 +412,22 @@ func (p *Processor) handleRequestHeaders(
 		Country:       countryPtr,
 		UserAgent:     uaPtr,
 		Authorization: authPtr,
+		ContentType:   ctPtr,
+		Origin:        originPtr,
+		SecFetchSite:  sfsPtr,
 		Trip:          tripPtr,
 		Passed:        passedChallenge,
 		Scanner:       scanner,
+	}
+
+	captureBody := shouldCaptureDecoyBody(decoy, method, authority, contentType, originHeader, secFetchSite) &&
+		!rh.GetEndOfStream()
+	if captureBody {
+		if clRaw := headers["content-length"]; clRaw != "" {
+			if cl, err := strconv.ParseInt(strings.TrimSpace(clRaw), 10, 64); err == nil && cl > maxForwardedBodyBytes {
+				captureBody = false
+			}
+		}
 	}
 
 	// Only decoy roots on the configured hostname (and GET/HEAD for API decoys)
@@ -416,12 +441,14 @@ func (p *Processor) handleRequestHeaders(
 			unchecked ||
 			(isOriginFirst(decoy.Response) && method != http.MethodGet && method != http.MethodHead) ||
 			(decoy.Match == "prefix" && !isDecoyRoot(decoy, pathname)))
-	if checkOrigin {
+	if checkOrigin || captureBody {
 		state.pendingDecoy = &pendingDecoyCheck{
-			decoy:      decoy,
-			payload:    payload,
-			clientAddr: clientAddr,
-			hasIP:      hasIP,
+			decoy:           decoy,
+			payload:         payload,
+			clientAddr:      clientAddr,
+			hasIP:           hasIP,
+			captureBody:     captureBody,
+			immediateOnBody: !checkOrigin && captureBody,
 		}
 		return continueRequestHeaders(nil)
 	}
@@ -431,6 +458,64 @@ func (p *Processor) handleRequestHeaders(
 	}
 	p.store.IncRequests()
 	return continueRequestHeaders(nil)
+}
+
+func (p *Processor) handleRequestBody(
+	stream extprocv3.ExternalProcessor_ProcessServer,
+	rb *extprocv3.HttpBody,
+	state *streamState,
+) *extprocv3.ProcessingResponse {
+	pending := state.pendingDecoy
+	if pending == nil || !pending.captureBody {
+		return &extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestBody{
+				RequestBody: &extprocv3.BodyResponse{},
+			},
+		}
+	}
+
+	chunk := rb.GetBody()
+	if !state.requestBodyOverflowed {
+		if state.requestBodyBuffer.Len()+len(chunk) > maxForwardedBodyBytes {
+			state.requestBodyOverflowed = true
+			state.requestBodyBuffer.Reset()
+		} else if len(chunk) > 0 {
+			state.requestBodyBuffer.Write(chunk)
+		}
+	}
+
+	if pending.immediateOnBody && (rb.GetEndOfStream() || state.requestBodyOverflowed) {
+		if !state.requestBodyOverflowed && state.requestBodyBuffer.Len() > 0 {
+			bodyStr := state.requestBodyBuffer.String()
+			pending.payload.Body = &bodyStr
+		}
+		state.requestBodyBuffer.Reset()
+		state.pendingDecoy = nil
+		if resp := p.serveDecoy(stream.Context(), pending.decoy, pending.payload, pending.clientAddr, pending.hasIP, state.method); resp != nil {
+			return resp
+		}
+		p.store.IncRequests()
+		return &extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestBody{
+				RequestBody: &extprocv3.BodyResponse{},
+			},
+		}
+	}
+
+	if rb.GetEndOfStream() {
+		if !state.requestBodyOverflowed && state.requestBodyBuffer.Len() > 0 {
+			bodyStr := state.requestBodyBuffer.String()
+			pending.payload.Body = &bodyStr
+		}
+		state.requestBodyBuffer.Reset()
+		pending.captureBody = false
+	}
+
+	return &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_RequestBody{
+			RequestBody: &extprocv3.BodyResponse{},
+		},
+	}
 }
 
 func (p *Processor) serveDecoy(
@@ -501,7 +586,7 @@ func (p *Processor) handleResponseHeaders(
 		contentType := headers["content-type"]
 		pending := state.pendingDecoy
 		state.pendingDecoy = nil
-		if originHasNothing(statusCode, contentType, pending.decoy) {
+		if pending.immediateOnBody || originHasNothing(statusCode, contentType, pending.decoy) {
 			if resp := p.serveDecoy(stream.Context(), pending.decoy, pending.payload, pending.clientAddr, pending.hasIP, state.method); resp != nil {
 				return resp
 			}

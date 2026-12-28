@@ -3,6 +3,10 @@ locals {
   lure_cel = var.host_match_cel != "" ? (
     "(${var.host_match_cel}) && (request.path == '/robots.txt' || request.path == '/llms.txt')"
   ) : "request.path == '/robots.txt' || request.path == '/llms.txt'"
+  interactive_decoy_path_cel = "request.method == 'POST' && (request.path == '/mcp' || request.path == '/graphql' || request.path.startsWith('/internal/mcp') || request.path.startsWith('/mcp-internal') || request.path.startsWith('/tools/mcp') || request.path.startsWith('/ops/mcp'))"
+  interactive_decoy_cel = var.host_match_cel != "" ? (
+    "(${var.host_match_cel}) && ${local.interactive_decoy_path_cel}"
+  ) : local.interactive_decoy_path_cel
   default_cel = var.host_match_cel != "" ? (
     "(${var.host_match_cel}) && request.path.startsWith('/')"
   ) : "request.path.startsWith('/')"
@@ -144,6 +148,34 @@ resource "google_network_services_lb_traffic_extension" "site_guard" {
         forward_attributes = length(var.forward_attributes) > 0 ? var.forward_attributes : null
         metadata = {
           "superagent_chain" = "lure-files"
+        }
+      }
+    }
+  }
+
+  dynamic "extension_chains" {
+    for_each = var.enable_interactive_decoy_bodies ? [1] : []
+    content {
+      name = "site-guard-interactive-decoys"
+
+      match_condition {
+        cel_expression = local.interactive_decoy_cel
+      }
+
+      extensions {
+        name      = "site-guard-callout"
+        authority = "site-guard.superagent.internal"
+        service   = google_compute_backend_service.callout.self_link
+        timeout   = var.timeout
+        fail_open = true
+        supported_events = [
+          "REQUEST_HEADERS",
+          "REQUEST_BODY",
+          "RESPONSE_HEADERS",
+        ]
+        forward_attributes = length(var.forward_attributes) > 0 ? var.forward_attributes : null
+        metadata = {
+          "superagent_chain" = "interactive-decoys"
         }
       }
     }

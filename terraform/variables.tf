@@ -80,6 +80,12 @@ variable "enable_lure_file_append" {
   default     = true
 }
 
+variable "enable_interactive_decoy_bodies" {
+  description = "Add a dedicated POST-only chain for /mcp and /graphql decoys so the callout can inspect bounded JSON-RPC and GraphQL introspection bodies without streaming request bodies on regular traffic."
+  type        = bool
+  default     = true
+}
+
 variable "forward_attributes" {
   description = "Optional list of Service Extensions attributes to forward (e.g. [\"source.ip\", \"source.client_region\"]). Leave empty for compatibility with older provider versions; X-Forwarded-For is parsed safely on GCP ALBs."
   type        = list(string)
