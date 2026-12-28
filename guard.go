@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	packageVersion          = "0.4.3"
+	packageVersion          = "0.4.4"
 	scannerHeader           = "x-superagent-scanner"
 	originCheckHeader       = "x-superagent-origin-check"
 	originBypassHeader      = "x-superagent-origin-bypass"
@@ -36,6 +36,7 @@ const (
 	escalatedPassWorkBits   = 18
 	maxLocalEscalations     = 5000
 	maxAppendBodyLen        = 500_000
+	maxForwardedBodyBytes   = 8192
 )
 
 var (
@@ -418,6 +419,10 @@ type DecoyRequest struct {
 	Country       *string `json:"country"`
 	UserAgent     *string `json:"user_agent"`
 	Authorization *string `json:"authorization"`
+	Body          *string `json:"body,omitempty"`
+	ContentType   *string `json:"content_type,omitempty"`
+	Origin        *string `json:"origin,omitempty"`
+	SecFetchSite  *string `json:"sec_fetch_site,omitempty"`
 	Trip          *string `json:"trip"`
 	Passed        bool    `json:"passed,omitempty"`
 	Scanner       bool    `json:"scanner"`
@@ -658,8 +663,64 @@ func matchDecoyEvasion(decoys []Decoy, pathname string) *Decoy {
 	return nil
 }
 
+func isTokenResponse(response string) bool {
+	switch response {
+	case "internal_api", "mcp", "debug_json", "graphql":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBodyResponse(response string) bool {
+	switch response {
+	case "mcp", "graphql":
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONContentType(value string) bool {
+	media := value
+	if idx := strings.IndexByte(media, ';'); idx >= 0 {
+		media = media[:idx]
+	}
+	media = strings.TrimSpace(strings.ToLower(media))
+	return media == "application/json" ||
+		(strings.HasPrefix(media, "application/") && strings.HasSuffix(media, "+json"))
+}
+
+func isCrossSiteRequest(authority, origin, secFetchSite string) bool {
+	if strings.EqualFold(strings.TrimSpace(secFetchSite), "cross-site") {
+		return true
+	}
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" {
+		return true
+	}
+	return !strings.EqualFold(parsed.Hostname(), stripHostPort(authority))
+}
+
+func shouldCaptureDecoyBody(decoy *Decoy, method, authority, contentType, origin, secFetchSite string) bool {
+	if decoy == nil || !strings.EqualFold(method, http.MethodPost) || !isBodyResponse(decoy.Response) {
+		return false
+	}
+	if decoy.Response == "mcp" {
+		return isJSONContentType(contentType) && !isCrossSiteRequest(authority, origin, secFetchSite)
+	}
+	return true
+}
+
 func carriesDecoyToken(decoy *Decoy, authHeader string) bool {
-	if decoy.Response != "internal_api" && decoy.Response != "mcp" {
+	if !isTokenResponse(decoy.Response) {
 		return false
 	}
 	auth := strings.TrimSpace(authHeader)
@@ -671,7 +732,7 @@ func carriesDecoyToken(decoy *Decoy, authHeader string) bool {
 
 func isOriginFirst(response string) bool {
 	switch response {
-	case "ai_api", "mcp", "internal_api", "ollama_api":
+	case "ai_api", "mcp", "internal_api", "ollama_api", "graphql":
 		return true
 	default:
 		return false
@@ -680,7 +741,7 @@ func isOriginFirst(response string) bool {
 
 func isJSON404Real(response string) bool {
 	switch response {
-	case "ai_api", "mcp", "ollama_api":
+	case "ai_api", "mcp", "ollama_api", "graphql":
 		return true
 	default:
 		return false
